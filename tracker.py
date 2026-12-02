@@ -39,6 +39,15 @@ No fixed price targets. Sends crisp alerts for:
   Report me verdict + main driver + flip watch + Fear&Greed/BTC.D context.
   Auto Telegram reports: extreme zone entry (>=75 / <=25), 15+ point swing in 2h,
   plus digest every PULSE_DIGEST_HOURS (default 6, 0 = off). Data: OKX + Hyperliquid.
+- Big Move alerts (v8.5): BTC/ETH/SOL 1 ghante me 2%+ (ya BTC $1000 / ETH $100 /
+  SOL $1.50) bhaaga to EK alert — direction + driver (short squeeze / liquidation
+  cascade / taker buying / whale flow) + taker, L/S, funding, OI, 1h liquidation
+  context. Prediction nahi — move shuru hote hi 10 minute ke andar pakda jata hai.
+- Noise control (v8.5): book imbalance, taker pressure, walls, L/S, funding flip,
+  premium, OI divergence, vol breakout turant NAHI bajte — 6h Pulse digest me ek
+  line me aate hain. Instant sirf: big move, $50M+ whale, liquidation cascade,
+  macro/war/FRED, Pulse extreme/swing. Ghante me max 6 instant alerts + restart
+  par warm-up poll (pehle poll me kuch nahi bhejta).
 - Sentiment & positioning: Fear & Greed extremes (contrarian), BTC dominance trend
   (alt pressure vs alt-friendly), Deribit BTC/ETH options put/call OI ratio + max pain.
 - Macro intelligence v2: FRED official data (CPI, Core CPI, PPI, unemployment, payrolls —
@@ -172,6 +181,25 @@ def can_alert(state, key, cooldown_sec=3600):
         state["last_alerts"][key] = now
         return True
     return False
+
+def buffer_digest(state, items):
+    """v8.5: shor wale signals turant mat bhejo — 6h Pulse digest me ek line
+    me jayenge. Duplicate lines nahi, max 20 lines."""
+    pend = state.get("pending_digest", [])
+    for a in items:
+        first = a.split("\n")[0].replace("*", "")[:120]
+        if first and first not in pend and len(pend) < 20:
+            pend.append(first)
+    state["pending_digest"] = pend
+
+def seen_twice(state, key, sig):
+    """v8.5: signal tabhi pakka jab wahi signal pichhle poll me bhi dikha ho.
+    Order-book jaise flicker karne wale signals ka ek-poll ka jhatka ignore
+    hota hai — spoof wall alert nahi banta."""
+    now = time.time()
+    prev = state.get(key)
+    state[key] = {"sig": sig, "ts": now}
+    return bool(prev and prev.get("sig") == sig and now - prev.get("ts", 0) <= 1500)
 
 def get_coingecko():
     try:
@@ -567,7 +595,8 @@ def check_volume_spike(state, data):
         chg = info.get("usd_24h_change", 0)
         # Large 24h move without fixed target: flag unusual momentum
         if abs(chg) > 8:
-            key = f"vol_{coin}_{int(chg)}"
+            # v8.5: key me chg tha — har poll naya key, cooldown bekaar tha.
+            key = f"vol_{coin}_{'up' if chg > 0 else 'down'}"
             if can_alert(state, key, 7200):
                 direction = "up" if chg > 0 else "down"
                 alerts.append(f"📊 *{coin.upper()} Momentum:* {chg:+.1f}% in 24h — bada move, whales/exchange flow check karo.")
@@ -902,8 +931,11 @@ def check_book_walls(state, hl_ctx):
                     usd = px * sz
                     if usd > best_usd:
                         best_px, best_usd = px, usd
-            if best_usd >= 5_000_000 and can_alert(
-                    state, f"wall_{coin}_{name}_{int(best_px)}", 14400):
+            # v8.5: key me price tha — har poll naya key, cooldown kabhi lagta hi
+            # nahi tha. Ab key sirf coin+side; $10M+ aur do poll lagatar tabhi alert.
+            wall_bucket = int(best_px / (mid * 0.005)) if mid else 0
+            if best_usd >= 10_000_000 and seen_twice(state, f"wall_seen_{coin}_{name}", wall_bucket) and can_alert(
+                    state, f"wall_{coin}_{name}", 14400):
                 side = "support 🟢" if is_bid else "resistance 🔴"
                 alerts.append(f"🧱 *Book Wall ({coin}):* ${best_usd/1e6:.1f}M {name} wall "
                               f"@ ${best_px:,.2f} ({side})")
@@ -1632,6 +1664,7 @@ def check_market_pulse(state, hl_ctx, prices):
         alerts.append(pulse_report_text(
             score, label, subs, hl_ctx,
             "🚨 *Market Pulse Alert:* market extreme zone me enter hua", extra))
+        state["pulse_digest_ts"] = now  # v8.5: digest ka timer yahin se — same cheez dobara na aaye
     state["pulse_zone"] = zone
     # trigger 2: 2 ghante me 15+ points ka swing
     target = now - 2 * 3600
@@ -1643,6 +1676,7 @@ def check_market_pulse(state, hl_ctx, prices):
             alerts.append(pulse_report_text(
                 score, label, subs, hl_ctx,
                 f"⚡ *Market Pulse Swing:* 2 ghante me {swing:+.0f} points — {d}", extra))
+            state["pulse_digest_ts"] = now  # v8.5: digest ka timer yahin se — same cheez dobara na aaye
     # trigger 3: periodic digest
     if PULSE_DIGEST_HOURS > 0 and now - state.get("pulse_digest_ts", 0) >= PULSE_DIGEST_HOURS * 3600:
         state["pulse_digest_ts"] = now
@@ -1660,7 +1694,104 @@ def check_market_pulse(state, hl_ctx, prices):
             if wbits:
                 dextra = (extra + " | " if extra else "") + "🐋 Whale flows: " + " • ".join(wbits)
             state["whale_digest"] = {"in": 0.0, "out": 0.0, "neutral": 0.0, "n": 0}
+        # v8.5: ghante bhar ke roke gaye digest-only signals yahin flush hote hain
+        pend = state.get("pending_digest") or []
+        if pend:
+            dextra = (dextra + " | " if dextra else "") + "🔇 Digest signals: " + " • ".join(pend)
+            state["pending_digest"] = []
         alerts.append(pulse_report_text(score, label, subs, hl_ctx, "🎯 *Market Pulse Digest*", dextra))
+    return alerts
+
+
+# ============ v8.5 Big Move alerts: 2%+ ya BTC $1000 / ETH $100 / SOL $1.50 in 1h ============
+BIG_MOVE_PCT = 0.02
+BIG_MOVE_USD = {"BTC": 1000.0, "ETH": 100.0, "SOL": 1.50}
+
+def check_big_move(state, hl_ctx, prices):
+    """Bada move pakdo + samjhao kya hua: 1 ghante me 2%+ (ya BTC $1000 /
+    ETH $100 / SOL $1.50) bhaaga to EK alert — direction, driver, taker,
+    L/S, funding, OI, 1h liquidation, whale flow sab ek jagah. Prediction
+    nahi hai — move shuru hote hi 10 minute ke andar pakda jata hai."""
+    alerts = []
+    now = time.time()
+    cg = {"BTC": "bitcoin", "ETH": "ethereum", "SOL": "solana"}
+    for coin, uly, instId in FUT_SYMBOLS:
+        mid = (hl_ctx.get(coin) or {}).get("mid", 0)
+        if not mid:
+            continue
+        key = f"bigmove_hist_{coin}"
+        hist = state.get(key, [])
+        hist.append([now, mid])
+        hist = [h for h in hist if now - h[0] <= 2 * 3600][-25:]
+        state[key] = hist
+        target = now - 3600
+        old = min(hist, key=lambda h: abs(h[0] - target)) if hist else None
+        if not old or abs(now - old[0] - 3600) > 900:
+            continue  # 1 ghante ka baseline abhi nahi bana
+        prev_px = old[1]
+        chg = (mid - prev_px) / prev_px if prev_px else 0
+        usd_move = mid - prev_px
+        if abs(chg) < BIG_MOVE_PCT and abs(usd_move) < BIG_MOVE_USD[coin]:
+            continue
+        direction = "up" if chg > 0 else "down"
+        if not can_alert(state, f"bigmove_{coin}_{direction}", 3600):
+            continue
+        # ---- context: move ke peeche kya hua ----
+        taker = get_taker_ratio_now(coin)
+        try:
+            r = requests.get(OKX_API + "/api/v5/rubik/stat/contracts/long-short-account-ratio",
+                             params={"ccy": coin}, timeout=15).json()
+            lsr = float(r["data"][0][1])
+        except Exception:
+            lsr = None
+        fr = (hl_ctx.get(coin) or {}).get("funding", 0) or 0
+        oi_chg = get_oi_change_pct(coin, 1)
+        long_liq = short_liq = 0.0
+        try:
+            items = fetch_liquidations(coin, uly, mid, state)
+            cutoff = int((now - 3600) * 1000)
+            for ts, usd, pos, venue, uid in items:
+                if ts >= cutoff:
+                    if pos == "long":
+                        long_liq += usd
+                    elif pos == "short":
+                        short_liq += usd
+        except Exception as e:
+            print(f"[BIGMOVE LIQ ERROR {coin}] {e}")
+        wd = state.get("whale_digest") or {}
+        # ---- driver: sabse bada kaaran ek line me ----
+        if chg > 0 and short_liq > 2 * max(long_liq, 1) and short_liq >= 1_000_000:
+            driver = f"Short squeeze — ${short_liq/1e6:.1f}M shorts rekt"
+        elif chg < 0 and long_liq > 2 * max(short_liq, 1) and long_liq >= 1_000_000:
+            driver = f"Long liquidation cascade — ${long_liq/1e6:.1f}M longs rekt"
+        elif chg > 0 and taker and taker >= 1.5:
+            driver = f"Taker buyers aggressive {taker:.2f}x — strong buying"
+        elif chg < 0 and taker and taker <= 0.67:
+            driver = f"Taker sellers aggressive {taker:.2f}x — strong selling"
+        elif chg > 0 and (wd.get("out") or 0) > 0:
+            driver = f"Whales exchange se bahar ${wd['out']/1e6:.0f}M — accumulation"
+        elif chg < 0 and (wd.get("in") or 0) > 0:
+            driver = f"Whales exchange me andar ${wd['in']/1e6:.0f}M — selling pressure"
+        else:
+            driver = "Koi ek clear driver nahi — momentum move"
+        arrow = "🚀" if chg > 0 else "🔻"
+        lines = [f"{arrow} *BIG MOVE ({coin}):* {chg:+.1%} in 1h — ${prev_px:,.2f} → ${mid:,.2f}",
+                 f"_{driver}_"]
+        ctx = []
+        if taker:
+            ctx.append(f"Taker {'buyers' if taker >= 1 else 'sellers'} {taker:.2f}x (30m)")
+        if lsr is not None:
+            ctx.append(f"L/S {lsr:.2f}")
+        ctx.append(f"fund {fr*100:+.4f}%/h")
+        if oi_chg is not None:
+            ctx.append(f"OI {oi_chg:+.1%} (1h)")
+        if long_liq + short_liq > 0:
+            ctx.append(f"Liq 1h: longs ${long_liq/1e6:.1f}M / shorts ${short_liq/1e6:.1f}M")
+        if ctx:
+            lines.append(" • ".join(ctx))
+        chg24 = (prices.get(cg[coin]) or {}).get("usd_24h_change", 0) or 0
+        lines.append(f"24h: {chg24:+.1f}%")
+        alerts.append("\n".join(lines))
     return alerts
 
 
@@ -1708,41 +1839,66 @@ def main_loop():
             btc_price = prices.get("bitcoin", {}).get("usd", 0)
             hl_ctx = get_hl_ctx()     # Hyperliquid futures data, shared by checks
 
+            # v8.5: turant sirf badi cheez — baaki sab digest me.
             alerts += check_macro(state)
             alerts += check_war_news(state)
             alerts += check_event_calendar(state)  # FOMC/CPI advance alerts, no API
             if poll_count % 3 == 1:  # every ~30 min (GDELT: 1 req / 5 sec)
                 alerts += check_macro_news(state)  # Fed news + financial press crypto coverage
-                alerts += check_pump_radar(state)  # L1/L2 volume anomaly (OKX 1H)
-                alerts += check_alt_squeeze(state)  # HL alt funding squeeze setups
-                alerts += check_relative_strength(state)  # BTC dump me hold karne wale alts
                 alerts += check_fear_greed(state)  # Fear & Greed extremes
             if poll_count % 6 == 1:  # every ~1 hour
-                alerts += check_btc_dominance(state)  # BTC.D trend (CoinGecko global)
-                alerts += check_deribit_options(state)  # put/call ratio + max pain
                 alerts += check_fred_releases(state)  # CPI/PPI/jobs prints → bullish/bearish verdict
-            if poll_count % 36 == 1:  # every ~6 hours
-                alerts += check_stablecoin_flows(state)  # DeFiLlama stablecoin liquidity
-                alerts += check_polymarket_fed(state)  # Polymarket FOMC odds shifts
             alerts += check_whales(state)
-            alerts += check_volume_spike(state, prices)
             alerts += check_eth_whales(state, eth_price)      # every poll (~10 min)
             alerts += check_liquidations(state, hl_ctx)       # every poll
             alerts += check_funding(state, hl_ctx)             # every poll
             alerts += check_market_pulse(state, hl_ctx, prices) # every poll (OI momentum ke liye liquidity se pehle)
-            alerts += check_liquidity_hl(state, hl_ctx)        # every poll
-            alerts += check_ls_ratio(state)                   # every poll
-            alerts += check_taker_pressure(state)             # every poll
-            alerts += check_premium(state)                    # every poll
-            alerts += check_funding_flip(state)               # every poll
-            alerts += check_book_walls(state, hl_ctx)         # every poll
-            alerts += check_oi_divergence(state, hl_ctx)      # every poll
-            alerts += check_vol_breakout(state)               # every poll
+            alerts += check_big_move(state, hl_ctx, prices)    # v8.5: 2%+ / 1h move + driver
+            # Digest-only: ye signals turant nahi bajenge — 6h Pulse digest
+            # me ek line me aayenge. Inka kaam big-move ka context dena hai.
+            digest_items = []
+            if poll_count % 3 == 1:
+                digest_items += check_pump_radar(state)  # L1/L2 volume anomaly (OKX 1H)
+                digest_items += check_alt_squeeze(state)  # HL alt funding squeeze setups
+                digest_items += check_relative_strength(state)  # BTC dump me hold karne wale alts
+            if poll_count % 6 == 1:
+                digest_items += check_btc_dominance(state)  # BTC.D trend (CoinGecko global)
+                digest_items += check_deribit_options(state)  # put/call ratio + max pain
+            if poll_count % 36 == 1:  # every ~6 hours
+                digest_items += check_stablecoin_flows(state)  # DeFiLlama stablecoin liquidity
+                digest_items += check_polymarket_fed(state)  # Polymarket FOMC odds shifts
+            digest_items += check_volume_spike(state, prices)
+            digest_items += check_liquidity_hl(state, hl_ctx)        # every poll
+            digest_items += check_ls_ratio(state)                   # every poll
+            digest_items += check_taker_pressure(state)             # every poll
+            digest_items += check_premium(state)                    # every poll
+            digest_items += check_funding_flip(state)               # every poll
+            digest_items += check_book_walls(state, hl_ctx)         # every poll
+            digest_items += check_oi_divergence(state, hl_ctx)      # every poll
+            digest_items += check_vol_breakout(state)               # every poll
+            buffer_digest(state, digest_items)
+
             if poll_count % 18 == 1:                           # every ~3 hours
+                # v8.3 rule andar hi hai: instant SIRF $50M+ flow par, baaki digest
                 alerts += check_btc_whales(state, btc_price)   # BTC blocks are ~8MB
 
+            if poll_count == 1:
+                # Warm-up poll: sirf baseline bharo, kuch mat bhejo — restart ke
+                # baad /tmp state wipe hone par saare alerts ek saath na barsein.
+                alerts = []
+            # v8.5 safety cap: ek ghante me zyada se zyada 6 instant alerts;
+            # digest hamesha jata hai (wahi flush karta hai).
+            now = time.time()
+            hour = state.get("alert_hour", {})
+            if now - hour.get("start", 0) >= 3600:
+                hour = {"start": now, "n": 0}
+                state["alert_hour"] = hour
             for a in alerts:
-                send_telegram(a)
+                if a.startswith("🎯") or hour["n"] < 6:
+                    if send_telegram(a):
+                        hour["n"] += 1
+                else:
+                    buffer_digest(state, [a])
 
             save_state(state)
             print(f"[{datetime.now(timezone.utc).isoformat()}] checked, {len(alerts)} alerts")
