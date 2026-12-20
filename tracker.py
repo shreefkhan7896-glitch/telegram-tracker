@@ -843,6 +843,36 @@ def check_ls_ratio(state):
     return alerts
 
 
+def check_binance_top_traders(state):
+    """v8.7 (user request 20 Dec): Binance top traders kya kar rahe hain.
+    Top-trader position ratio (bade accounts ka paisa kis taraf) vs global
+    account ratio (aam bheed). Dono ulta ho to wahi asli signal hai.
+    NOTE: Binance kuch regions se block hai (451/restricted) — wahan ye
+    chup-chaap kuch nahi bhejega, OKX L/S pehle se hai hi."""
+    alerts = []
+    for coin, _, _ in FUT_SYMBOLS:
+        sym = coin + "USDT"
+        try:
+            top = requests.get("https://fapi.binance.com/futures/data/topLongShortPositionRatio",
+                               params={"symbol": sym, "period": "1h", "limit": 1}, timeout=15).json()
+            glob = requests.get("https://fapi.binance.com/futures/data/globalLongShortAccountRatio",
+                                params={"symbol": sym, "period": "1h", "limit": 1}, timeout=15).json()
+            top_r = float(top[0]["longShortRatio"])
+            glob_r = float(glob[0]["longShortRatio"])
+        except Exception as e:
+            print(f"[BINANCE TOP ERROR {coin}] {e}")
+            continue
+        if top_r >= 1.3 and glob_r <= 0.9 and can_alert(state, f"bintop_{coin}_bull", 21600):
+            alerts.append(f"🐋 *Binance Top Traders ({coin}):* bade trader long {top_r:.2f} vs bheed {glob_r:.2f} — smart money long, bheed short (bullish 📈)")
+        elif top_r <= 0.75 and glob_r >= 1.2 and can_alert(state, f"bintop_{coin}_bear", 21600):
+            alerts.append(f"🐋 *Binance Top Traders ({coin}):* bade trader short {top_r:.2f} vs bheed {glob_r:.2f} — smart money short, bheed long (bearish 📉)")
+        elif top_r >= 2.0 and can_alert(state, f"bintop_{coin}_hi", 21600):
+            alerts.append(f"🐋 *Binance Top Traders ({coin}):* top trader bahut zyada long {top_r:.2f} (bheed {glob_r:.2f})")
+        elif top_r <= 0.5 and can_alert(state, f"bintop_{coin}_lo", 21600):
+            alerts.append(f"🐋 *Binance Top Traders ({coin}):* top trader bahut zyada short {top_r:.2f} (bheed {glob_r:.2f})")
+    return alerts
+
+
 def check_taker_pressure(state):
     """OKX taker buy/sell volume - kaun aggressive hai.
     NOTE: columns [ts, buyVol, sellVol] - direction empirically verified."""
@@ -1888,6 +1918,8 @@ def main_loop():
             digest_items += check_volume_spike(state, prices)
             digest_items += check_liquidity_hl(state, hl_ctx)        # every poll
             digest_items += check_ls_ratio(state)                   # every poll
+            if poll_count % 6 == 1:
+                digest_items += check_binance_top_traders(state)    # v8.7: Binance top traders, hourly
             digest_items += check_taker_pressure(state)             # every poll
             digest_items += check_premium(state)                    # every poll
             digest_items += check_funding_flip(state)               # every poll
