@@ -334,24 +334,43 @@ def check_macro_news(state):
     queries = [
         # (key, query, cooldown_sec, prefix)
         ("fed",
-         '("Federal Reserve" OR FOMC OR "rate decision" OR "rate cut" OR "rate hike" OR CPI) AND (market OR stocks OR crypto OR bitcoin)',
+         '("Federal Reserve" OR FOMC OR Powell OR "rate decision" OR "rate cut" OR "rate hike") AND (market OR stocks OR crypto OR bitcoin) sourcelang:english',
          21600, "🏦 *Fed/Macro News:*"),
         ("press",
-         '(bitcoin OR crypto) AND (ETF OR regulation OR "central bank" OR "Wall Street")',
+         '(bitcoin OR crypto) AND (ETF OR regulation OR "central bank" OR "Wall Street") sourcelang:english',
          43200, "📰 *Crypto Press:*"),
     ]
+    # v8.7: Indian stock-market khabrein (Sensex/Nifty/FII/RBI, Punjabi/Hindi
+    # headlines) group me aa rahi thi — title filter se roko. Fed wali khabar
+    # me Fed/FOMC/Powell/rate ka zikr lazmi, press wali me bitcoin/crypto.
+    junk = ("sensex", "nifty", "fii", "fiis", "rbi", "dalal street",
+            "share bazaar", "stock market outlook", "indian market",
+            "india market", "rupee")
+    must = {"fed": ("federal reserve", "fomc", "powell", "rate cut",
+                    "rate hike", "rate decision", "fed "),
+            "press": ("bitcoin", "crypto", "btc", "ethereum")}
     for key, q, cd, prefix in queries:
         try:
             time.sleep(6)  # GDELT rate limit respect
             url = "https://api.gdeltproject.org/api/v2/doc/doc"
-            params = {"query": q, "mode": "ArtList", "maxrecords": 3, "format": "json", "timespan": "6h"}
+            params = {"query": q, "mode": "ArtList", "maxrecords": 10, "format": "json", "timespan": "6h"}
             r = requests.get(url, params=params, timeout=20)
             articles = r.json().get("articles", [])
-            if articles and can_alert(state, f"macronews_{key}", cd):
-                top = articles[0]
-                title = top.get("title", "Macro news")[:130]
-                title = auto_translate(title)
-                src = top.get("source", "")
+            picked = None
+            for a in articles:
+                t = a.get("title", "")
+                tl = t.lower()
+                if not t or any(j in tl for j in junk):
+                    continue
+                if sum(1 for c in t if ord(c) > 127) > len(t) * 0.2:
+                    continue  # non-English (Punjabi/Hindi script) headline
+                if not any(m in tl for m in must[key]):
+                    continue
+                picked = a
+                break
+            if picked and can_alert(state, f"macronews_{key}", cd):
+                title = auto_translate(picked.get("title", "Macro news")[:130])
+                src = picked.get("source", "")
                 alerts.append(f"{prefix} {title}\n_{src}_ — crypto par asar pad sakta hai.")
         except Exception as e:
             print(f"[GDELT MACRO ERROR {key}] {e}")
@@ -1874,8 +1893,15 @@ def start_health_server():
 def main_loop():
     start_health_server()  # keep Render free service awake via UptimeRobot pings
     print(f"[START] Tracker running, poll every {POLL_INTERVAL}s")
-    send_telegram("✅ *Tracker Online*\nMacro + Whale + Futures full pack 24/7 shuru.")
     state = load_state()
+    # v8.7: har restart/deploy par "Tracker Online" group me spam ban raha tha
+    # (20 Dec: 5 min me 2 baar). Ab sirf tab bhejo jab purana state mile aur
+    # tracker sach me 30+ min band raha ho (outage se wapas aaya). Fresh
+    # deploy par /tmp khaali hota hai — chup raho.
+    last_poll = state.get("last_poll_ts", 0)
+    if last_poll and time.time() - last_poll > 1800:
+        gap_min = int((time.time() - last_poll) / 60)
+        send_telegram(f"✅ *Tracker wapas online* — takreeban {gap_min} min band raha tha.\nMacro + Whale + Futures full pack 24/7 jaari hai.")
     poll_count = state.get("poll_count", 0)
     while True:
         try:
@@ -1950,6 +1976,7 @@ def main_loop():
                 else:
                     buffer_digest(state, [a])
 
+            state["last_poll_ts"] = time.time()
             save_state(state)
             print(f"[{datetime.now(timezone.utc).isoformat()}] checked, {len(alerts)} alerts")
         except Exception as e:
