@@ -182,14 +182,31 @@ def can_alert(state, key, cooldown_sec=3600):
         return True
     return False
 
+DIGEST_DROP = ("Book Imbalance", "Taker Pressure")  # v8.6: flicker signals, har poll ulta
+DIGEST_MAX = 6
+
 def buffer_digest(state, items):
-    """v8.5: shor wale signals turant mat bhejo — 6h Pulse digest me ek line
-    me jayenge. Duplicate lines nahi, max 20 lines."""
+    """v8.6 noise cut: digest me sirf kaam ke signals, max 6.
+    - Book Imbalance / Taker Pressure bilkul drop (screenshot 20 Dec: ek hi
+      digest me buy wall aur sell wall dono, khud se takrate hue).
+    - Ek signal type + coin ki sirf sabse taaza line (numbers badalne par
+      nayi line nahi banti).
+    - 6 se zyada ho to purani girti hai, taaza rehti hai."""
+    import re as _re
     pend = state.get("pending_digest", [])
+    if isinstance(pend, list):  # purana format -> dict me badlo
+        pend = {}
     for a in items:
-        first = a.split("\n")[0].replace("*", "")[:120]
-        if first and first not in pend and len(pend) < 20:
-            pend.append(first)
+        first = a.split("\n")[0].replace("*", "").strip()[:120]
+        if not first or any(d in first for d in DIGEST_DROP):
+            continue
+        key = _re.sub(r"[0-9][0-9.,x%+/\-]*", "", first)
+        key = _re.sub(r"\s+", " ", key).strip().lower()
+        pend[key] = first
+    while len(pend) > DIGEST_MAX:
+        # L/S extreme sabse kaam ka hai — pehle baaki purane girao
+        victim = next((k for k, v in pend.items() if "L/S Ratio" not in v), next(iter(pend)))
+        pend.pop(victim)
     state["pending_digest"] = pend
 
 def seen_twice(state, key, sig):
@@ -1695,10 +1712,11 @@ def check_market_pulse(state, hl_ctx, prices):
                 dextra = (extra + " | " if extra else "") + "🐋 Whale flows: " + " • ".join(wbits)
             state["whale_digest"] = {"in": 0.0, "out": 0.0, "neutral": 0.0, "n": 0}
         # v8.5: ghante bhar ke roke gaye digest-only signals yahin flush hote hain
-        pend = state.get("pending_digest") or []
-        if pend:
-            dextra = (dextra + " | " if dextra else "") + "🔇 Digest signals: " + " • ".join(pend)
-            state["pending_digest"] = []
+        pend = state.get("pending_digest") or {}
+        lines = list(pend.values()) if isinstance(pend, dict) else list(pend)
+        if lines:
+            dextra = (dextra + "\n" if dextra else "") + "🔇 Khaas signals:\n" + "\n".join("• " + l for l in lines[:6])
+            state["pending_digest"] = {}
         alerts.append(pulse_report_text(score, label, subs, hl_ctx, "🎯 *Market Pulse Digest*", dextra))
     return alerts
 
